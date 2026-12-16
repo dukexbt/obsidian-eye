@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Living ASCII Eye — Obsidian / Precision Tracking</title>
+<style>
+  :root { color-scheme: dark; background: #050505; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #050505; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  .credit {position:fixed;right:max(20px,env(safe-area-inset-right));bottom:max(18px,env(safe-area-inset-bottom));z-index:2;font:12px/1.5 monospace;color:#96918b;text-decoration:none;letter-spacing:.03em;}
+  .credit:hover,.credit:focus-visible {color:#e5b56e;}
+</style>
+</head>
+<body>
+<canvas id="eye" aria-label="Animated amber ASCII eye that follows your pointer and blinks when clicked."></canvas>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.querySelector('#eye');
+  const ctx = canvas.getContext('2d', {alpha:false});
+  const still = document.createElement('canvas');
+  const sc = still.getContext('2d');
+  const TAU = Math.PI * 2;
+  const clamp = (v,a=0,b=1) => Math.max(a,Math.min(b,v));
+  const mix = (a,b,t) => a+(b-a)*t;
+  const smooth = (a,b,v) => { const t=clamp((v-a)/(b-a)); return t*t*(3-2*t); };
+  const hash = (x,y,s=0) => {
+    let h = Math.imul(x+521, 374761393) ^ Math.imul(y+912, 668265263) ^ Math.imul(s+17, 1442695041);
+    h = Math.imul(h ^ (h>>>13), 1274126177); return ((h ^ (h>>>16))>>>0)/4294967296;
+  };
+  // Only characters in the supplied alphabet are ever drawn on the canvas.
+  const light = '.,-';
+  const medium = '()/!‘’“'.replace('‘','');
+  const heavy = '@&?;:';
+  const skinGlyphs = '()/-.,;:’';
+  const pick = (s,r) => s[Math.min(s.length-1,Math.floor(r*s.length))];
+  let w=0,h=0,dpr=1,unit=1,cellW=1,cellH=1,fontsize=1,cells=[];
+  let pointerX=.5,pointerY=.5,gx=0,gy=0,mx=0,my=0,energy=0;
+  let lastInput=performance.now(), lastTime=lastInput, nextSaccade=lastTime+500;
+  let nextBlink=lastTime+3600, blinkStart=-1e9, raf=0;
+  // Keep the last gaze direction when the pointer leaves the viewport.
+  function gazeTarget(x,y){
+    // Screen edges map to the full anatomical range, independently on each axis.
+    const nx=clamp(x*2-1,-1,1), ny=clamp(y*2-1,-1,1);
+    const tx=nx*.49;
+    // The iris can naturally disappear partially under the lids at extreme gaze.
+    // Its pupil center must still remain inside the eye opening.
+    const [top,bottom]=lids(tx);
+    const ty=ny*(ny<0?.245:.225);
+    return [tx,clamp(ty,top+.065+.018,bottom-.065+.018)];
+  }
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+  const colorCache=new Map();
+  function color(r,g,b) {
+    // Quantizing colors reduces repeated CSS parsing while preserving subtle shading.
+    r=clamp(Math.round(r/4)*4,0,255);g=clamp(Math.round(g/4)*4,0,255);b=clamp(Math.round(b/4)*4,0,255);
+    const k=(r<<16)|(g<<8)|b;
+    let v=colorCache.get(k); if(!v){v=`rgb(${r},${g},${b})`;colorCache.set(k,v);} return v;
+  }
+  // The almond-shaped opening is asymmetric, as in a real human eye.
+  function lids(x){
+    const q=clamp(1-x*x); const slant=-.046*x + .014*Math.sin(x*2.8);
+    return [slant-.365*Math.pow(q,.83)*(1-.15*x),slant+.292*Math.pow(q,.79)*(1+.12*x)];
+  }
+  // Generate branching capillaries once. Their fine, curved paths are sampled by glyph cells.
+  const vessels=[];
+  function segment(x1,y1,x2,y2,strength,width){vessels.push({x1,y1,x2,y2,strength,width});}
+  function branch(x,y,a,len,side,seed,depth=0){
+    let px=x,py=y; const steps=9;
+    for(let i=0;i<steps;i++){
+      const k=i/steps;
+      a += (hash(seed,i,depth)-.48)*.62 + Math.sin(i*1.6+seed)*.12;
+      const nx=px+Math.cos(a)*len/steps, ny=py+Math.sin(a)*len/steps;
+      segment(px,py,nx,ny,(1-.55*k)*(depth?.61:1),depth?.0048:.0085);
+      if(depth===0 && (i===2||i===5)) branch(px,py,a+(hash(seed,i,8)>.5?1:-1)*(.48+hash(seed,i,4)*.5),len*.48,side,seed+i*47,1);
+      px=nx;py=ny;
+    }
+  }
+  for(const side of [-1,1]){
+    for(let j=0;j<16;j++){
+      const x=side*(.92+hash(j,side,10)*.055), y=-.11+j*.014-side*.04;
+      const angle=(side===1?Math.PI:0)+(hash(j,side,11)-.5)*1.55;
+      branch(x,y,angle,.19+hash(j,side,12)*.29,side, j+side*73);
+    }
+    for(let j=0;j<6;j++){
+      const x=side*(.48+j*.07), l=lids(x), top=j%2===0;
+      branch(x,(top?l[0]:l[1])+(top?.015:-.015), (top?Math.PI/2:-Math.PI/2)+(hash(j,side,15)-.5)*1.2,.09+hash(j,side,16)*.11,side,133+j+side*37);
+    }
+  }
+  function veins(x,y){
+    let v=0;
+    if(Math.abs(x)<.29)return v;
+    for(const s of vessels){
+      if(x<Math.min(s.x1,s.x2)-.026||x>Math.max(s.x1,s.x2)+.026||y<Math.min(s.y1,s.y2)-.026||y>Math.max(s.y1,s.y2)+.026)continue;
+      const dx=s.x2-s.x1,dy=s.y2-s.y1;
+      const t=clamp(((x-s.x1)*dx+(y-s.y1)*dy)/(dx*dx+dy*dy));
+      const d=Math.hypot(x-s.x1-dx*t,y-s.y1-dy*t);
+      v=Math.max(v,Math.exp(-Math.pow(d/s.width,2))*s.strength);
+    }
+    return v;
+  }
+  function draw(c,g,r,b,blue,target=ctx){
+    if(Math.max(r,b,blue)<11)return;
+    target.fillStyle=color(r,b,blue);target.fillText(g,c.px,c.py);
+  }
+  function skin(c,top,bottom,target=ctx){
+    const {x,y,n,n2,n3}=c;
+    const d=y<top?top-y:y>bottom?y-bottom:0;
+    const fade=Math.exp(-Math.pow(x/1.07,6)-Math.pow((y+.04)/.59,4));
+    const upper=y<top;
+    const fold=Math.exp(-Math.pow((y-(top-.112-.018*Math.cos(x*4)))/.021,2))*smooth(.98,.36,Math.abs(x));
+    const browFold=Math.exp(-Math.pow((y-(top-.19))/.07,2))*smooth(1,.38,Math.abs(x));
+    const lowerFold=Math.exp(-Math.pow((y-(bottom+.065+.017*Math.sin(x*3)))/.028,2));
+    const striation=.5+.5*Math.sin(x*57+y*23+3*Math.sin(x*17-y*8));
+    const pores=.5+.5*Math.sin(x*137+y*91+4*Math.sin(x*24-y*32));
+    let a=(13+22*n+23*striation+51*fold+20*lowerFold+12*browFold+8*pores)*fade*Math.exp(-d*1.8);
+    if(n2<.19+(1-fade)*.5)return;
+    let g=pick(skinGlyphs,n3);
+    if(d<.022 && Math.abs(x)<1.005){
+      a+=upper?19:54;g=upper?pick('/()!;',n3):pick('.,:;’,',n3);
+    }
+    // Fine eyelash silhouettes and a few warm glints on the upper lid.
+    if(upper && Math.abs(x)<1.02 && d<.125){
+      const slope=x*.69;const f=(x-slope*d-.62*x*d*d)*44;
+      const lash=Math.abs(Math.sin(f*Math.PI))<.28;
+      if(lash && d<.044+.083*hash(Math.floor(f),2,18)){
+        a=12+15*n+18*Math.exp(-d*15);g=x<-.12?'(':x>.13?'/':')';
+      }else if(d<.065 && n>.62){a+=13;g=pick('/()!',n3);}
+    }
+    draw(c,g,a*1.24,a*.83,a*.70,target);
+  }
+  function resize(){
+    w=innerWidth;h=innerHeight;dpr=Math.min(devicePixelRatio||1,2);
+    canvas.width=still.width=Math.round(w*dpr);canvas.height=still.height=Math.round(h*dpr);
+    unit=Math.min(w*.418,h*.94);
+    // A fixed angular grid produces finer detail on larger displays, without excessive fill calls.
+    cellW=Math.max(3.0,unit/108);fontsize=cellW/.615;cellH=fontsize*.91;
+    for(const c of [ctx,sc]){c.setTransform(dpr,0,0,dpr,0,0);c.font=`${fontsize}px "Courier New", monospace`;c.textAlign='center';c.textBaseline='middle';}
+    sc.fillStyle='#050505';sc.fillRect(0,0,w,h);
+    cells=[];
+    const cx=w/2,cy=h*.51;
+    for(let iy=-Math.ceil(unit*.87/cellH);iy<=Math.ceil(unit*.87/cellH);iy++){
+      for(let ix=-Math.ceil(unit*1.31/cellW);ix<=Math.ceil(unit*1.31/cellW);ix++){
+        const x=ix*cellW/unit,y=iy*cellH/unit;
+        const [top,bottom]=lids(x);
+        const c={px:cx+ix*cellW,py:cy+iy*cellH,x,y,top,bottom,n:hash(ix,iy,1),n2:hash(ix,iy,2),n3:hash(ix,iy,3),v:0};
+        if(Math.abs(x)<=1.012 && y>=top-.13 && y<=bottom+.13){c.v=veins(x,y);cells.push(c);}
+        else skin(c,top,bottom,sc);
+        if(cells[cells.length-1]===c && (Math.abs(x)>1 || y<top || y>bottom)){skin(c,top,bottom,sc);c.staticSkin=true;}
+      }
+    }
+  }
+  function startBlink(now){if(now-blinkStart>420){blinkStart=now;nextBlink=now+3000+Math.random()*4000;}}
+  function blinkAmount(now){
+    const t=now-blinkStart;
+    if(t<0||t>310)return 0;
+    if(t<100)return smooth(0,100,t);
+    if(t<135)return 1;
+    return 1-smooth(135,310,t);
+  }
+  function iris(c,dx,dy,r,angle,pupil,now,shade){
+    const {n,n2,n3}=c;
+    const ring=1-smooth(.85,1.015,r);
+    const warp=angle+.018*Math.sin(angle*17+r*12)+.012*Math.cos(angle*29-r*17);
+    const fiber=.5+.5*Math.sin(warp*79+Math.sin(angle*19+r*12)*1.7+r*13);
+    const fiber2=.5+.5*Math.sin(warp*137-r*9+Math.sin(angle*31)*1.9);
+    const ray=.5+.5*Math.sin(angle*42+Math.sin(angle*13)*2+r*8);
+    const collar=Math.exp(-Math.pow((r-(pupil+.11+.025*Math.sin(angle*14)))/.055,2));
+    const fleck= .5+.5*Math.sin(r*85+angle*26+Math.sin(angle*16)*3);
+    const crypt=Math.pow(.5+.5*Math.sin(angle*23+Math.sin(angle*11)*2+r*7),5)*Math.exp(-(((r-.63)/.20)**2));
+    const furrow=Math.pow(.5+.5*Math.cos(r*59+2.6*Math.sin(angle*8)+1.6*Math.cos(angle*17)),8)*smooth(.66,.88,r);
+    const sunburst=.5+.5*Math.sin(angle*37+Math.sin(angle*9)*2.5+r*8);
+    let g,rgb;
+    if(r<pupil){
+      const a=(8+10*n+6*ray)*shade;
+      g=pick(heavy,n3);rgb=[a*.86,a*.79,a*.72];
+    }else{
+      let a=(61+105*fiber+45*fiber2+34*ray+44*collar+19*fleck+15*n)*ring*shade;
+      a*=1-.62*crypt-.24*furrow;
+      a*=smooth(pupil-.006,pupil+.045,r)*.78+.22;
+      g=pick(crypt>.32?'@&?;:':fiber>.52?(Math.cos(angle)*Math.sin(angle)>0?'()!(/':')(/!'):";:’“/-",n3);
+      if(r>.88)g=pick(heavy,n3);
+      const honey=smooth(.48,.77,r);
+      rgb=[a*1.35,a*(.47+.35*fiber2+.16*collar+.13*honey),a*(.07+.15*ray+.10*sunburst*honey)];
+      if(r>.94)rgb=[14+rgb[0]*.28,12+rgb[1]*.25,10+rgb[2]*.2];
+    }
+    // A fixed light source reflects from the cornea, moving less than the iris.
+    const hx=dx+.09+gx*.62,hy=dy+.129+gy*.62;
+    const glint=Math.exp(-((hx/.105)**2+(hy/.029)**2)*1.08);
+    const reflection=Math.exp(-(((hx-.026)/.058)**2+((hy+.027)/.012)**2)*1.25)*.57;
+    const wetArc=Math.exp(-(((r-.89)/.023)**2))*Math.pow(Math.max(0,Math.cos(angle-1.10)),12)*.28;
+    const small=Math.exp(-(((dx-.075+gx*.65)/.027)**2+((dy+.078+gy*.65)/.021)**2)*1.5);
+    const core=(Math.abs(hx)<.047 && Math.abs(hy+.003)<.010 && n2>.13)? .98:0;
+    const gloss=Math.max(core,glint*(n2>.13?1:.35),reflection,small*.86,wetArc);
+    if(gloss>.1){g=pick('-.“’,',n3);rgb=rgb.map((a,i)=>mix(a,[245,246,239][i],gloss));}
+    draw(c,g,...rgb);
+  }
+  function frame(now){
+    const dt=clamp(now-lastTime,0,100);lastTime=now;
+    const reduce=reduced.matches;
+    const [tx,ty]=gazeTarget(pointerX,pointerY);
+    // Fast, frame-rate-independent exponential easing: no overshoot or axis lag.
+    const blend=1-Math.exp(-dt/42);
+    gx=mix(gx,tx,blend);gy=mix(gy,ty,blend);
+    if(now>nextSaccade){mx=(Math.random()-.5)*.008;my=(Math.random()-.5)*.006;nextSaccade=now+230+Math.random()*950;}
+    energy*=Math.exp(-dt/560);
+    if(!reduce && now>nextBlink)startBlink(now);
+    const blink=blinkAmount(now), t=now/1000;
+    const ix=gx+(reduce?0:mx+Math.sin(t*29)*.0013),iy=gy+(reduce?0:my+Math.cos(t*23)*.0011)-.018;
+    const rx=.335*(1-.22*clamp(Math.abs(gx)/.49)),ry=.351*(1-.13*clamp(Math.abs(gy)/.245));
+    const pupil=.395+(reduce?0:.016*Math.sin(t*1.75)+.008*Math.sin(t*3.18)-.033*energy);
+    const beat=reduce?1:1+.075*Math.pow(Math.max(0,Math.sin(t*TAU*1.08)),6);
+    ctx.drawImage(still,0,0,w,h);
+    for(const c of cells){
+      const {x,y,top,bottom,n,n2,n3,v}=c;
+      const seam=mix(top,bottom,.83), u=mix(top,seam,blink), l=mix(bottom,seam,blink);
+      if(Math.abs(x)>1 || y<u || y>l || l-u<.008){
+        if(!c.staticSkin)skin(c,u,l);
+        if(blink>.65 && Math.abs(y-seam)<.013 && Math.abs(x)<.98)draw(c,pick('/-;()',n3),43,21,17);
+        continue;
+      }
+      const edge=Math.min(y-u,l-y), shade=(.36+.64*smooth(0,.088,y-u))*(.67+.33*smooth(0,.061,l-y));
+      const dx=x-ix,dy=y-iy;
+      const r=Math.hypot(dx/rx,dy/ry);
+      if(r<1.025){iris(c,dx,dy,r,Math.atan2(dy/ry,dx/rx),pupil,now,shade);continue;}
+      const spherical=Math.pow(clamp(1-Math.pow(x*.91,2)-Math.pow(y*1.36,2)),.6);
+      const red=smooth(.58,1,Math.abs(x));
+      const soft=(.88+.12*Math.sin(x*18+y*28+3*Math.sin(y*14)));
+      let a=(122+127*spherical+18*n)*shade*soft;
+      let g=pick(n>.36?'/-’“':light,n3);
+      let rr=a*(1-.02*red),gg=a*(1-.46*red),bb=a*(.94-.53*red);
+      const vein=clamp(v*beat*1.18+red*.14);
+      if(vein>.16){rr=mix(rr,155+70*n,vein);gg=mix(gg,10+22*n,vein);bb=mix(bb,20+18*n,vein);g=pick(';/()!’,:',n3);}
+      if(y-u<.013){rr*=.43;gg*=.36;bb*=.32;g=pick(':/;()',n3);}
+      if(l-y<.014){const wet=.32+.34*n;rr=mix(rr,218,wet);gg=mix(gg,118,wet);bb=mix(bb,97,wet);g=pick('-,.’',n3);}
+      if(n2<.018)continue;
+      draw(c,g,rr,gg,bb);
+    }
+    raf=requestAnimationFrame(frame);
+  }
+  function move(e){
+    const now=performance.now();
+    const rect=canvas.getBoundingClientRect();
+    const x=clamp((e.clientX-rect.left)/Math.max(rect.width,1)),y=clamp((e.clientY-rect.top)/Math.max(rect.height,1));
+    energy=clamp(Math.hypot(x-pointerX,y-pointerY)*350/Math.max(12,now-lastInput)+energy*.45);
+    pointerX=x;pointerY=y;lastInput=now;
+  }
+  addEventListener('resize',resize,{passive:true});
+  window.addEventListener('pointermove',move,{passive:true});
+  canvas.addEventListener('pointerenter',move,{passive:true});
+  canvas.addEventListener('pointerdown',e=>{if(e.pointerType!=='mouse')canvas.setPointerCapture(e.pointerId);move(e);startBlink(performance.now());},{passive:true});
+  addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault();startBlink(performance.now());}});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){cancelAnimationFrame(raf);}else{lastTime=performance.now();raf=requestAnimationFrame(frame);}});
+  resize();raf=requestAnimationFrame(frame);
+})();
+</script>
+<a class="credit" href="https://x.com/dvkexbt" target="_blank" rel="noopener noreferrer">made by @dvkexbt</a>
+</body>
+</html>
